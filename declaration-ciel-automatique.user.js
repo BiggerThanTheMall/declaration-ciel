@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA - Agent Déclaration CIEL
 // @namespace    https://ltoa-assurances.fr/
-// @version      1.0.18
+// @version      1.0.19
 // @description  Traite les contrats CIEL, contrôle chaque preuve de paiement dans toute la GED, puis génère une déclaration Excel financièrement sécurisée et un JSON auditable.
 // @author       LTOA Assurances
 // @match        https://courtage.modulr.fr/*
@@ -20,7 +20,7 @@
     'use strict';
 
     const APP_ID = 'ltoa-agent-declaration-ciel';
-    const CURRENT_VERSION = '1.0.17';
+    const CURRENT_VERSION = '1.0.19';
     const STORAGE_KEY = 'ltoa.agentDeclarationCiel.v0.1';
     const ACTIVE_MONTH_KEY = 'ltoa.agentDeclarationCiel.activeMonth.v1';
     const MONTH_STATE_PREFIX = 'ltoa.agentDeclarationCiel.month.v1.';
@@ -4442,6 +4442,13 @@
             #${APP_ID} .ltoa-review-panel footer nav { justify-content: flex-end; }
         }
     `;
+    style.textContent += `
+        #${APP_ID} {font-family:inherit;max-width:calc(100vw - 24px)}
+        #${APP_ID} .ltoa-agent-panel {box-sizing:border-box;max-width:calc(100vw - 24px);max-height:calc(100vh - 92px);overflow:auto;overscroll-behavior:contain;background:var(--mdr-color-surface,#fff);color:var(--mdr-color-text,#131f2e);border:1px solid var(--mdr-color-border,#d2dae0);border-radius:var(--mdr-radius-lg,12px);box-shadow:0 8px 24px #131f2e24}
+        #${APP_ID} .ltoa-agent-panel :is(button,input,select) {border-radius:var(--mdr-radius-sm,6px);font-family:inherit;font-size:13px;min-height:var(--button-height,33px)}
+        #${APP_ID}-company-entry {white-space:nowrap;gap:8px}
+        #${APP_ID}-company-entry .fa {color:var(--mdr-color-primary-text,#5e7687)}
+    `;
     document.head.appendChild(style);
     document.body.appendChild(root);
 
@@ -4914,10 +4921,10 @@
         const entry = document.createElement('a');
         entry.id = `${APP_ID}-company-entry`;
         entry.href = '#';
-        entry.className = 'square_icon_text low_margin_right tooltip';
+        entry.className = 'ui_button low_margin_right tooltip';
         entry.title = 'Choisir un mois, charger le dernier Excel officiel, lancer, reprendre ou contrôler une déclaration CIEL';
         entry.innerHTML = `
-            <span class="fa fa-file-excel fa-inverse low_padding_right"></span>
+            <span class="fa fa-file-excel"></span>
             Déclaration CIEL
         `;
         const gedEntry = actions.querySelector('a.edm_opening');
