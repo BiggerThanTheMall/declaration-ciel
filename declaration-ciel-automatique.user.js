@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTOA - Agent Déclaration CIEL
 // @namespace    https://ltoa-assurances.fr/
-// @version      1.0.19
+// @version      1.0.20
 // @description  Traite les contrats CIEL, contrôle chaque preuve de paiement dans toute la GED, puis génère une déclaration Excel financièrement sécurisée et un JSON auditable.
 // @author       LTOA Assurances
 // @match        https://courtage.modulr.fr/*
@@ -20,7 +20,7 @@
     'use strict';
 
     const APP_ID = 'ltoa-agent-declaration-ciel';
-    const CURRENT_VERSION = '1.0.19';
+    const CURRENT_VERSION = '1.0.20';
     const STORAGE_KEY = 'ltoa.agentDeclarationCiel.v0.1';
     const ACTIVE_MONTH_KEY = 'ltoa.agentDeclarationCiel.activeMonth.v1';
     const MONTH_STATE_PREFIX = 'ltoa.agentDeclarationCiel.month.v1.';
@@ -474,6 +474,7 @@
         if (!match) throw new Error('Mois invalide.');
         const year = Number(match[1]);
         const monthIndex = Number(match[2]) - 1;
+        if(monthIndex<0 || monthIndex>11)throw new Error('Mois invalide.');
         const start = new Date(year, monthIndex, 1);
         const end = new Date(year, monthIndex + 1, 0);
         const format = date => `${String(date.getDate()).padStart(2, '0')}/${String(date.getMonth() + 1).padStart(2, '0')}/${date.getFullYear()}`;
@@ -1533,12 +1534,25 @@
         setTimeout(() => { location.href = CIEL_COMPANY_URL; }, 2200);
     }
 
+    function policyClientId(row) {
+        const ids=new Set();
+        for(const a of row.querySelectorAll('a[href*="clients_card.php"]')){
+            if(a.closest('.hidden,[hidden],.icons_cell'))continue;
+            const url=new URL(a.getAttribute('href'),location.origin);
+            if(url.origin!==location.origin || url.pathname!==CLIENT_PATH)continue;
+            url.searchParams.getAll('id').forEach(id=>ids.add(id));
+        }
+        if(ids.size>1 || [...ids].some(id=>!/^[1-9]\d*$/.test(id)))throw Error('Plusieurs fiches ou identifiant client invalide sur la ligne du contrat.');
+        return [...ids][0]||'';
+    }
+
     function parsePolicyRow(row) {
         const cells = Array.from(row.querySelectorAll(':scope > td'));
         const checkbox = row.querySelector('input[id^="forSelection_"]');
         const policyId = checkbox?.id.match(/(\d+)$/)?.[1] || '';
         return {
             policyId,
+            sourceClientId: policyClientId(row),
             referenceAndBusinessType: clean(cells[1]?.textContent),
             company: clean(cells[2]?.textContent),
             product: clean(cells[3]?.textContent),
@@ -1550,9 +1564,20 @@
     }
 
     function openPolicyRow(row, policy) {
-        const clickable = row.querySelector('td:nth-child(5), td:nth-child(2)') || row;
+        const ref=parsePolicyRow(row);
+        if(ref.policyId!==policy.policyId || ref.sourceClientId!==(policy.sourceClientId||'') ||
+           normalize(ref.company)!==normalize(policy.company) || ref.identity!==policy.identity) {
+            throw Error('La ligne du contrat a changé. Vérifiez les filtres.');
+        }
+        const clickable=row.querySelector('td:nth-child(5) a[href*="clients_card.php"]') || row.querySelector('td:nth-child(2)');
+        if (!clickable) throw Error('Lien de fiche introuvable.');
         setMessage(`Ouverture ${policy.identity || policy.policyId}…`);
-        setTimeout(() => clickable.click(), 300);
+        setTimeout(()=>{
+            if(!row.isConnected || !clickable.isConnected || parsePolicyRow(row).policyId!==policy.policyId) {
+                setMessage('La ligne a changé, ouverture suspendue.');return;
+            }
+            clickable.click();
+        },300);
     }
 
     function startVisibleBatch(readyRows = null) {
@@ -1561,6 +1586,12 @@
         if (!rows.length) throw new Error('Aucun contrat visible après filtrage.');
 
         const policies = rows.map(parsePolicyRow);
+        if (new Set(policies.map(p=>p.policyId)).size!==policies.length ||
+            policies.some(p=>!/^[1-9]\d*$/.test(p.policyId) ||
+                !/\bciel\b/.test(normalize(p.company)) || !p.identity ||
+                !/^\d{2}\/\d{2}\/\d{4}$/.test(p.effectDate) || normalize(p.state)!=='en cours')) {
+            throw Error('Contrat manquant, colonnes inattendues ou filtre incohérent. Vérifiez la liste avant de poursuivre.');
+        }
         const policy = policies[0];
         const state = loadState() || {
             version: CURRENT_VERSION,
@@ -1698,8 +1729,33 @@
         openPolicyRow(row, policy);
     }
 
+    function primaryCard(){
+        const cards=[...document.querySelectorAll('.vcard')].filter(el=>
+            !el.closest('#related_clients,#clients_users_and_contacts,.client_association_sub_tab,span.hidden,.icons_cell'));
+        const main=cards.filter(el=>el.closest('.entity_info_block_0'));
+        return (main.length?main:cards).length===1?(main[0]||cards[0]):null;
+    }
+    function cleanCardLines(node){
+        if(!node)return [];
+        const copy=node.cloneNode(true);
+        copy.querySelectorAll('button,script,style,[hidden],.hidden,input,textarea,.modulr-addr-btns,.contact_line_copy,.ui_copy_button,.modulr-age-badge').forEach(el=>el.remove());
+        copy.querySelectorAll('br').forEach(br=>br.replaceWith('\n'));
+        copy.querySelectorAll('div,li,p').forEach(el=>{el.prepend('\n');el.append('\n');});
+        return copy.textContent.split(/\r?\n/).map(s=>clean(s,250)).filter(Boolean);
+    }
+    function cardBirthDate(){
+        const root=primaryCard()?.closest('.entity_info_block_0')||document;
+        const values=new Set();
+        for(const label of root.querySelectorAll('.car_template_field p.normal_fade,.card_template_field p.normal_fade')){
+            if(label.closest('#related_clients,#clients_users_and_contacts,.client_association_sub_tab,.icons_cell,span.hidden') ||
+               normalize(label.textContent)!=='date de naissance')continue;
+            const value=cleanCardLines(label.nextElementSibling)[0];
+            if(/^\d{2}\/\d{2}\/\d{4}$/.test(value))values.add(value);
+        }
+        return values.size===1?[...values][0]:'';
+    }
     function extractPhone() {
-        const scope = document.querySelector('td.valign_top.medium_padding_right > div.card_template_section')
+        const scope = primaryCard() || document.querySelector('td.valign_top.medium_padding_right > div.card_template_section')
             || document.querySelector('.card_template_section')
             || document;
         const candidates = Array.from(scope.querySelectorAll('a, li, span, p'));
@@ -1712,7 +1768,7 @@
     }
 
     function extractEmail() {
-        const scope = document.querySelector('td.valign_top.medium_padding_right > div.card_template_section')
+        const scope = primaryCard() || document.querySelector('td.valign_top.medium_padding_right > div.card_template_section')
             || document.querySelector('.card_template_section')
             || document;
         const candidates = Array.from(scope.querySelectorAll('a, li, span, p'));
@@ -1733,9 +1789,25 @@
     }
 
     function extractClientPostalDetails(clientId, identity) {
+        const card=primaryCard();
+        const empty={civility:'',address:'',address2:'',postalCode:'',city:''};
+        if(card){
+            const main=card.querySelectorAll('[id="address_block_1"] .address_block_content');
+            const sources=main.length?main:card.querySelectorAll('.address_block_content');
+            const civility=normalizeCivility(cleanCardLines(card.querySelector('.vcard_name')).join(' '));
+            if(sources.length!==1)return {...empty,civility};
+            const parts=cleanCardLines(sources[0]);
+            if(/^france$/i.test(parts.at(-1)||''))parts.pop();
+            if(/^\d{5}$/.test(parts.at(-2)||''))parts.splice(-2,2,parts.slice(-2).join(' '));
+            const matches=parts.map(s=>s.match(/^(\d{5})\s+(.+)$/)).filter(Boolean);
+            if(matches.length!==1 || parts.at(-1)!==matches[0][0] || !/\p{L}/u.test(matches[0][2]))return {...empty,civility};
+            parts.pop();
+            return {civility,address:parts.shift()||'',address2:parts.join(' '),postalCode:matches[0][1],city:matches[0][2]};
+        }
+        if(document.querySelector('.vcard'))return empty;
         const section = document.querySelector('td.valign_top.medium_padding_right > div.card_template_section')
             || document.querySelector('.card_template_section');
-        const rawText = section?.innerText || section?.textContent || '';
+        const rawText = cleanCardLines(section).join('\n');
         const lines = rawText.split(/\r?\n/).map(line => clean(line, 250)).filter(Boolean);
         const identityTokens = normalize(identity).split(' ').filter(token => token.length >= 2);
         const civility = normalizeCivility(lines.find(line => {
@@ -1747,7 +1819,7 @@
         let city = '';
         let postalLineIndex = -1;
         for (let index = 0; index < lines.length; index += 1) {
-            const match = lines[index].match(/\b(\d{5})\b\s*[-–]?\s*(.*)$/);
+            const match = lines[index].match(/^(\d{5})\b\s*[-–]?\s*(.*)$/);
             if (!match) continue;
             postalCode = match[1];
             city = clean(match[2], 120);
@@ -1793,12 +1865,38 @@
         };
     }
 
-    function findPolicyRowOnClientCard(policyId) {
-        const marker = document.querySelector(`#expected_document_policy_${CSS.escape(policyId)}`);
-        if (marker) return marker.closest('tr');
-        const tables = Array.from(document.querySelectorAll('table.table_list'));
-        return tables.flatMap(table => Array.from(table.querySelectorAll('tbody tr')))
-            .find(row => normalize(row.textContent).includes('ciel')) || null;
+    function findPolicyRowOnClientCard(policyId){
+        if(!/^[1-9]\d*$/.test(policyId||''))return null;
+        const rows=new Set();
+        const markers=document.querySelectorAll('[id="expected_document_policy_'+policyId+'"],'+
+            '#clients_policies_list tr[data-entity_id="'+policyId+'"][data-class_name^="Policy"],'+
+            '#clients_policies_list a[href*="policy_id="]');
+        for(const el of markers){
+            if(el.closest('#related_clients,#clients_users_and_contacts,.client_association_sub_tab,span.hidden'))continue;
+            const row=el.closest('tr');
+            if(!row)continue;
+            if(el.tagName==='A' && el.id!=='expected_document_policy_'+policyId){
+                const u=new URL(el.getAttribute('href'),location.origin);
+                if(u.origin!==location.origin||u.searchParams.getAll('policy_id').join()!==String(policyId))continue;
+            }
+            rows.add(row);
+        }
+        return rows.size===1?[...rows][0]:null;
+    }
+
+    function verifiedCardId(selected,row){
+        const params=new URL(location.href).searchParams;
+        const ids=params.getAll('id');
+        if(!row||ids.length!==1||!/^[1-9]\d*$/.test(ids[0]))return '';
+        if(selected?.sourceClientId && ids[0]!==selected.sourceClientId)return '';
+        if(params.getAll('client_id').some(n=>n!==ids[0]))return '';
+        return ids[0];
+    }
+    function expectedGed(state){
+        const id=state?.client?.clientId;
+        if(!/^[1-9]\d*$/.test(id||''))return false;
+        return location.pathname.replace(/\/$/,'')===GED_PREFIX+id &&
+            (!state.selectedPolicy?.sourceClientId || state.selectedPolicy.sourceClientId===id);
     }
 
     function extractBeneficiaries() {
@@ -1846,11 +1944,13 @@
         const policyId = state.selectedPolicy?.policyId || '';
         const title = clean(document.querySelector('h1.page_title')?.textContent || document.title);
         const policyRow = findPolicyRowOnClientCard(policyId);
-        const clientId = document.querySelector('[id*="entity_id"]')?.id.match(/entity_id[:_](\d+)/)?.[1]
-            || document.querySelector('[class*="linked_contacts_container_"]')?.className.match(/linked_contacts_container_(\d+)/)?.[1]
-            || '';
-        const pageTextSample = clean(document.querySelector('.entity_info_block')?.textContent, 2500);
-        const clientBirthDate = pageTextSample.match(/Date de naissance(\d{2}\/\d{2}\/\d{4})/i)?.[1] || '';
+        const clientId = verifiedCardId(state.selectedPolicy,policyRow);
+        if(!clientId || (document.querySelector('.vcard') && !primaryCard())){
+            setMessage('Le contrat et la fiche ne peuvent pas être rapprochés. Aucune GED ouverte.');
+            return;
+        }
+        const pageTextSample = clean(cleanCardLines(primaryCard()?.closest('.entity_info_block_0')||primaryCard()||document.querySelector('.entity_info_block')).join(' '),2500);
+        const clientBirthDate = cardBirthDate();
         const postalDetails = extractClientPostalDetails(clientId, state.selectedPolicy?.identity || '');
 
         state.client = {
@@ -1864,35 +1964,21 @@
             policyRowText: clean(policyRow?.textContent),
             beneficiaries: extractBeneficiaries(),
             linkedClients: extractLinkedClients(),
-            primaryDetailsText: clean((document.querySelector('td.valign_top.medium_padding_right > div.card_template_section')
-                || document.querySelector('.card_template_section'))?.textContent, 2500),
+            primaryDetailsText: clean(cleanCardLines(primaryCard()||document.querySelector('.card_template_section')).join(' '),2500),
             pageTextSample,
         };
 
-        const gedLink = Array.from(document.querySelectorAll('a[href]')).find(link =>
-            normalize(link.textContent).includes('ouvrir la ged') ||
-            (link.classList.contains('ged_launcher') && link.closest('tr') === policyRow)
-        );
-        const directGedUrl = clientId ? `${location.origin}${GED_PREFIX}${clientId}` : '';
-        if (!directGedUrl && !gedLink) {
-            state.status = 'error';
-            state.warnings.push('Lien GED introuvable sur la fiche client.');
-            saveState(state);
-            setMessage('Fiche client lue, mais lien GED introuvable. Exportez le diagnostic de test.');
-            return;
-        }
-
-        state.status = 'opening-ged';
-        state.gedUrl = directGedUrl || gedLink.href;
+        const directGedUrl=location.origin+GED_PREFIX+clientId;
+        state.status='opening-ged';
+        state.gedUrl=directGedUrl;
         saveState(state);
         setMessage('Coordonnées et personnes assurées récupérées. Ouverture de la GED…');
-        setTimeout(() => {
-            if (directGedUrl) {
-                location.href = directGedUrl;
-            } else {
-                gedLink.click();
-            }
-        }, 500);
+        setTimeout(()=>{
+            const latest=loadState();
+            if(latest?.status!=='opening-ged'||latest.gedUrl!==directGedUrl||latest.selectedPolicy?.policyId!==policyId ||
+               verifiedCardId(latest.selectedPolicy,findPolicyRowOnClientCard(policyId))!==clientId)return;
+            location.href=directGedUrl;
+        },500);
     }
 
     function findGedClearFilterLink() {
@@ -1904,6 +1990,7 @@
     async function prepareFullGedAndCapture() {
         const state = loadState();
         if (!state || !['opening-ged', 'clearing-ged-filter'].includes(state.status)) return;
+        if(!expectedGed(state))return setMessage('Dossier documentaire différent de la fiche en cours. Lecture suspendue.');
         const clearLink = findGedClearFilterLink();
         const attempts = Number(state.gedFilterClearAttempts || 0);
         if (clearLink && attempts < 2) {
@@ -2720,6 +2807,7 @@
     async function captureGedAndContinue() {
         const state = loadState();
         if (!state || state.status !== 'opening-ged') return;
+        if(!expectedGed(state))return;
         const documents = await collectAllGedDocuments(state);
         documents.forEach(documentInfo => annotateDocumentRelevance(documentInfo, state));
         await readRelevantDocuments(documents.filter(documentInfo => documentInfo.declarationRelevance?.level !== 'unlikely'));
